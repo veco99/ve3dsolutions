@@ -281,6 +281,12 @@ body::before {
   line-height: 1.4;
 }
 
+/* PRODUCTS BACKGROUND: live 3D printer animation */
+#products { position: relative; overflow: hidden; padding-bottom: 96px; }
+#products > .section-inner { position: relative; z-index: 1; }
+#printBg { position: absolute; inset: 0; width: 100%; height: 100%; z-index: 0; pointer-events: none; display: block; }
+@media (max-width: 700px) { #products { padding-top: 230px; } }
+
 /* SECTIONS */
 .section {
   padding-block: 72px;
@@ -804,6 +810,7 @@ footer {
 
 <!-- PRODUCTS -->
 <section class="section" id="products">
+  <canvas id="printBg" aria-hidden="true"></canvas>
   <div class="section-inner">
     <div class="section-eyebrow">Sample Products</div>
     <h2 class="section-title">What We've Made</h2>
@@ -1108,4 +1115,199 @@ document.querySelectorAll('a[href^="#"]').forEach(a => {
     if (el) { e.preventDefault(); el.scrollIntoView({ behavior: 'smooth' }); }
   });
 });
+</script>
+
+<script>
+/* Live 3D printer animation behind the Sample Products section */
+(function () {
+  var section = document.getElementById('products');
+  var canvas = document.getElementById('printBg');
+  if (!section || !canvas) return;
+  var inner = section.querySelector('.section-inner');
+  var grid = section.querySelector('.products-grid');
+  var ctx = canvas.getContext('2d');
+  var reduceMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  var NL = 26;                 // layers per part
+  var HOLD = 2.2, FADE = 0.9;  // seconds after a part finishes
+  var jobs = ['FPC-01', 'GJ-01', 'RS-01'];
+  var jobIndex = 0;
+  var W = 0, H = 0, G = null;
+
+  // Part outlines: [left, right] spans (0..1 of part width) for layer position t (0..1)
+  var shapes = {
+    'FPC-01': function (t) { return [[0, 1 - 0.78 * t]]; },
+    'GJ-01':  function (t) { return t > 0.35 && t < 0.7 ? [[0.1, 0.32], [0.68, 0.9]] : [[0.1, 0.9]]; },
+    'RS-01':  function (t) { return t < 0.25 ? [[0, 1]] : [[0, 0.12], [0.88, 1]]; }
+  };
+
+  function css(name, fallback) {
+    var v = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+    return v || fallback;
+  }
+
+  function layout() {
+    var dpr = Math.min(window.devicePixelRatio || 1, 2);
+    W = section.clientWidth; H = section.clientHeight;
+    canvas.width = Math.round(W * dpr); canvas.height = Math.round(H * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    var sr = section.getBoundingClientRect(), ir = inner.getBoundingClientRect(), gr = grid.getBoundingClientRect();
+    var innerL = ir.left - sr.left, innerR = ir.right - sr.left, innerW = ir.width;
+    var narrow = W <= 700;
+    var L = Math.max(8, innerL - 40), R = Math.min(W - 8, innerR + 40);
+    var T = 26, B = H - 30;
+    var headH = 30, bedY, pw, px;
+    if (narrow) {
+      // phones: print in the space above the heading
+      var eb = section.querySelector('.section-eyebrow').getBoundingClientRect();
+      bedY = eb.top - sr.top - 40;
+      pw = Math.min(240, innerW * 0.6);
+      px = innerL + innerW / 2 - pw / 2;
+    } else {
+      // desktop: print to the right of the heading, above the cards
+      bedY = gr.top - sr.top - 30;
+      pw = Math.min(320, innerW * 0.3);
+      px = innerR - pw - 30;
+    }
+    var lh = Math.max(2, Math.min(6.5, (bedY - T - headH - 70) / NL));
+    G = { L: L, R: R, T: T, B: B, bedY: bedY, headH: headH, pw: pw, px: px, lh: lh, narrow: narrow };
+  }
+
+  function layerTime(i) {
+    var spans = shapes[jobs[jobIndex]](i / (NL - 1)), len = 0;
+    spans.forEach(function (s) { len += s[1] - s[0]; });
+    return 0.18 + len * 0.6;
+  }
+  function totalTime() { var t = 0; for (var i = 0; i < NL; i++) t += layerTime(i); return t; }
+
+  function roundRect(x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath();
+  }
+
+  function draw(elapsed) {
+    var accent = css('--accent', '#824646'), fg3 = css('--fg3', '#888880'),
+        border = css('--border', '#e2e0dc'), card = css('--card-bg', '#ffffff');
+    var job = jobs[jobIndex], shape = shapes[job];
+    ctx.clearRect(0, 0, W, H);
+
+    // where are we in the print?
+    var done = NL, nozzleX = G.px, printing = false, alpha = 1, moving = false;
+    var t = elapsed, total = totalTime();
+    if (t < total) {
+      printing = true;
+      for (var i = 0; i < NL; i++) {
+        var lt = layerTime(i);
+        if (t < lt) {
+          done = i;
+          var spans = shape(i / (NL - 1));
+          var travel = Math.max(0, t - 0.18) / (lt - 0.18);
+          moving = travel > 0;
+          var len = 0; spans.forEach(function (s) { len += s[1] - s[0]; });
+          var pos = travel * len, x = spans[0][0];
+          for (var k = 0; k < spans.length; k++) {
+            var sl = spans[k][1] - spans[k][0];
+            if (pos <= sl || k === spans.length - 1) { x = spans[k][0] + Math.min(pos, sl); break; }
+            pos -= sl;
+          }
+          if (i % 2 === 1) x = spans[spans.length - 1][1] - (x - spans[0][0]);
+          nozzleX = G.px + x * G.pw;
+          break;
+        }
+        t -= lt;
+      }
+    } else {
+      var after = elapsed - total;
+      if (after > HOLD) alpha = Math.max(0, 1 - (after - HOLD) / FADE);
+      nozzleX = G.px + G.pw + 30;
+    }
+    var nozzleY = printing ? G.bedY - (done + 1) * G.lh : G.bedY - NL * G.lh - 8;
+    var gantryY = nozzleY - G.headH;
+
+    // frame around the whole section
+    ctx.fillStyle = border;
+    ctx.fillRect(G.L - 5, G.T, 10, G.B - G.T);
+    ctx.fillRect(G.R - 5, G.T, 10, G.B - G.T);
+    ctx.fillRect(G.L - 5, G.T - 4, G.R - G.L + 10, 10);
+    roundRect(G.L - 26, G.B - 4, G.R - G.L + 52, 16, 5); ctx.fill();
+
+    // build plate
+    ctx.fillStyle = fg3; ctx.globalAlpha = 0.45;
+    ctx.fillRect(G.px - 30, G.bedY, G.pw + 60, 6);
+    ctx.globalAlpha = 1;
+
+    // printed layers
+    for (var j = 0; j < Math.min(done + 1, NL); j++) {
+      var sp = shape(j / (NL - 1)), y = G.bedY - (j + 1) * G.lh;
+      ctx.fillStyle = accent;
+      ctx.globalAlpha = alpha * (j % 2 ? 0.62 : 0.72);
+      if (j < done || !printing) {
+        sp.forEach(function (s) { ctx.fillRect(G.px + s[0] * G.pw, y, (s[1] - s[0]) * G.pw, G.lh - 0.6); });
+      } else {
+        sp.forEach(function (s) {
+          var a = G.px + s[0] * G.pw, b = G.px + s[1] * G.pw;
+          var from = j % 2 ? Math.max(a, nozzleX) : a, to = j % 2 ? b : Math.min(b, nozzleX);
+          if (to > from) ctx.fillRect(from, y, to - from, G.lh - 0.6);
+        });
+      }
+    }
+    ctx.globalAlpha = 1;
+
+    // filament tube from the top bar to the toolhead
+    ctx.strokeStyle = fg3; ctx.globalAlpha = 0.35; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(G.R - 14, G.T + 6);
+    ctx.quadraticCurveTo(G.R - 14, gantryY - 30, nozzleX + 8, gantryY - 2); ctx.stroke();
+
+    // gantry rod across the frame
+    ctx.fillStyle = fg3; ctx.globalAlpha = 0.4;
+    var rodL = G.narrow ? G.L : Math.max(G.L, G.px - 90); // keep the rod clear of the heading text
+    ctx.fillRect(rodL, gantryY + 6, G.R - rodL, 5);
+    ctx.globalAlpha = 1;
+
+    // toolhead
+    var hw = 42;
+    ctx.fillStyle = card; ctx.strokeStyle = fg3; ctx.lineWidth = 1.5; ctx.globalAlpha = 0.9;
+    roundRect(nozzleX - hw / 2, gantryY - 2, hw, G.headH - 8, 5); ctx.fill(); ctx.stroke();
+    ctx.beginPath(); ctx.arc(nozzleX - 5, gantryY + 9, 5, 0, Math.PI * 2); ctx.stroke();
+    ctx.fillStyle = fg3;
+    ctx.beginPath();
+    ctx.moveTo(nozzleX - 5, gantryY + G.headH - 10); ctx.lineTo(nozzleX + 5, gantryY + G.headH - 10);
+    ctx.lineTo(nozzleX + 1.5, nozzleY); ctx.lineTo(nozzleX - 1.5, nozzleY); ctx.closePath(); ctx.fill();
+    ctx.globalAlpha = 1;
+
+    if (printing && moving) {
+      var g = ctx.createRadialGradient(nozzleX, nozzleY, 0, nozzleX, nozzleY, 10);
+      g.addColorStop(0, 'rgba(255,140,90,0.85)'); g.addColorStop(1, 'rgba(255,140,90,0)');
+      ctx.fillStyle = g; ctx.beginPath(); ctx.arc(nozzleX, nozzleY, 10, 0, Math.PI * 2); ctx.fill();
+    }
+
+  }
+
+  layout();
+  if (reduceMotion) { draw(totalTime() + 0.1); window.addEventListener('resize', function () { layout(); draw(totalTime() + 0.1); }); return; }
+
+  var last = null, offset = 0, running = true;
+  function frame(now) {
+    if (!running) { last = null; return; }
+    if (last !== null) offset += Math.min(now - last, 100) / 1000;
+    last = now;
+    if (offset > totalTime() + HOLD + FADE) { offset = 0; jobIndex = (jobIndex + 1) % jobs.length; }
+    draw(offset);
+    requestAnimationFrame(frame);
+  }
+  function setRunning(on) {
+    if (on === running) return;
+    running = on;
+    if (on) requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+
+  if ('ResizeObserver' in window) new ResizeObserver(layout).observe(section);
+  else window.addEventListener('resize', layout);
+  document.addEventListener('visibilitychange', function () { setRunning(!document.hidden); });
+  if ('IntersectionObserver' in window) {
+    new IntersectionObserver(function (e) { setRunning(e[0].isIntersecting && !document.hidden); }).observe(section);
+  }
+})();
 </script>
